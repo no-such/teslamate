@@ -70,12 +70,13 @@ stack. If your "settings.env" was created before this setting appeared, add the 
 requires a public domain name, it cannot be used with localhost.
 
 If you want to create a backup of the database, you can do it by running the following command (the backup is
-readable by you only, keep it that way, and keep a copy of "settings.env" with it because the data is encrypted with
-a key from that file):
-```(umask 077; docker compose --file services.yml exec -T database pg_dump -U teslamate teslamate > ./database.bck)```
+readable by you only, keep it that way, and keep a copy of "settings.env" with it because OAuth tokens are encrypted
+with a key from that file while trip/GPS telemetry is stored in plain SQL):
+`(umask 077; rm -f ./database.bck.part && docker compose --file services.yml exec -T database pg_dump -U teslamate teslamate > ./database.bck.part && chmod 600 ./database.bck.part && mv -f ./database.bck.part ./database.bck)`
 
-To restore that backup, rename it to "database.tmp" and re-configure the stack. Keep the backup under any other name,
-otherwise it will be restored on the next re-configuration of the stack, replacing the current data.
+To restore that backup, copy it as "database.tmp" and re-configure the stack. Keep the original backup under another
+name, because "database.tmp" is deleted once restored (and any existing "database.tmp" replaces the current data on the
+next re-configuration of the stack).
 
 ## Uninstallation
 

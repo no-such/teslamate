@@ -93,12 +93,19 @@ EOL
 # Read the config, configs generated earlier have no tunnel
 fi; source "${SETTINGS}"; TUNNEL="${TUNNEL-}"
 
+# Fail fast if an invalid or empty backup path was placed manually
+if { test -e "${DATABASE}" || test -L "${DATABASE}"; } && { test ! -f "${DATABASE}" || test ! -s "${DATABASE}"; }; then
+  style 1 "The backup file ${DATABASE} is empty or not a regular file\n"
+  exit 1
+fi
+
 # Backup the database to upgrade postgres, an existing backup is going to be restored anyway
 if test -e "${SERVICES}" && test ! -s "${DATABASE}"; then
   docker compose --file "${SERVICES}" up --detach database
   ready
-  VERSION="$(docker compose --file "${SERVICES}" exec -T database pg_config --version | grep -oE '[0-9]+' | head -n1)"
-  if test "${VERSION}" != "${POSTGRES}"; then
+  VERSION="$(docker compose --file "${SERVICES}" exec -T database pg_config --version)"
+  [[ "${VERSION}" =~ [0-9]+ ]] && VERSION="${BASH_REMATCH[0]}" || VERSION=""
+  if test -n "${VERSION}" && test "${VERSION}" -lt "${POSTGRES}"; then
     confirm "Upgrading postgres is needed. Would you like to create a backup with old data, upgrade postgres and restore the backup?" || exit 0
     docker compose --file "${SERVICES}" stop teslamate grafana
     docker compose --file "${SERVICES}" exec -T database pg_dump -U teslamate teslamate > "${DATABASE}.part"
@@ -234,17 +241,20 @@ EOL
 # Stop the stack
 docker compose --file "${SERVICES}" down --remove-orphans
 
-# Restore the backup if exists
+# Restore the backup if exists, clearing only the database volume so Caddy and Grafana data stay intact
 if test -s "${DATABASE}"; then
-  docker compose --file "${SERVICES}" down --volumes grafana database
+  docker compose --file "${SERVICES}" run --rm -T --no-deps --entrypoint sh database -c \
+    'rm -rf /var/lib/postgresql/* /var/lib/postgresql/.[!.]* /var/lib/postgresql/..?*'
   docker compose --file "${SERVICES}" up --detach database
   ready
+  docker compose --file "${SERVICES}" exec -T database psql -v ON_ERROR_STOP=1 -U teslamate -d teslamate -c \
+    "CREATE EXTENSION IF NOT EXISTS cube WITH SCHEMA public; CREATE EXTENSION IF NOT EXISTS earthdistance WITH SCHEMA public;"
   docker compose --file "${SERVICES}" exec -T database psql -v ON_ERROR_STOP=1 -U teslamate -d teslamate < "${DATABASE}"
+  rm -f "${DATABASE}"
 fi
 
-# Start the stack and remove the backup which is restored
+# Start the stack
 docker compose --file "${SERVICES}" up --detach
-rm -f "${DATABASE}"
 
 # Remove old images, the credentials below are shown even if it fails
 docker image prune --force || true
