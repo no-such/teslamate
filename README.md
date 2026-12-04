@@ -34,11 +34,10 @@ teslamate.example.com works, but teslamate.home.example.com does not.*
    ```
 
 3. If you want to use a Cloudflare tunnel, create it before the installation: in the Cloudflare dashboard, go to "Zero
-   Trust" – "Networks" – "Connectors" (previously "Tunnels"), create a tunnel of the type "Cloudflared", add a public
-   hostname with your domain name (a subdomain, if any, goes to "Subdomain"), the type "HTTP" and the URL "caddy:80",
-   and copy the token of the tunnel (the long string after "--token" in the shown command). Do not run that command,
-   the tunnel will be run by this tool. Ensure the domain's Cloudflare SSL/TLS mode is set to "Full" or "Full (Strict)"
-   (not "Off"). The tunnel stays offline until the installation is finished.
+   Trust" – "Networks" – "Connectors" (previously "Tunnels"), create a tunnel of the type "Cloudflared", and copy the
+   token of the tunnel (the long string after "--token" in the shown command). Do not run that command, the tunnel will
+   be run by this tool, and do not add a public hostname yet — Cloudflare lets you add routes once the connector
+   connects in step 6. Ensure the domain's Cloudflare SSL/TLS mode is set to "Full" or "Full (Strict)" (not "Off").
 
 4. If you have the backup of the database, copy the backup named as "database.tmp" to the directory:
    ```
@@ -50,6 +49,11 @@ teslamate.example.com works, but teslamate.home.example.com does not.*
    cd ~/teslamate
    bash -c "$(curl -fsSL https://github.com/no-such/teslamate/raw/master/install.sh)"
    ```
+
+6. If you use a Cloudflare tunnel, return to the Cloudflare dashboard after the installation finishes: once the
+   connector appears online, continue the tunnel wizard (or open the tunnel's published application routes) and add a
+   public hostname with your domain name (a subdomain, if any, goes to "Subdomain"), the type "HTTP" and the URL
+   "caddy:80".
 
 The file structure created by this tool during installation is as follows:
 
@@ -69,22 +73,23 @@ certificate authorities.
 
 ## Maintenance
 
-If you want to change the domain name (when you host TeslaMate on a public server), timezone, 2FA, or the way the
-traffic reaches the server, just edit the file named "settings.env", and re-configure the stack as shown in the last
-step of the installation instructions. If you want to upgrade the stack, just re-configure the stack. If you forgot the
-password, just re-configure the stack and a new password will be generated. Note that re-configuring the stack always
-generates a new password and invalidates existing sessions, so log in again in the browser tabs which were opened before
-it.
+If you want to upgrade the stack, just re-configure it (step 5 of the installation instructions) and confirm "Keep these
+settings?" — your existing password, 2FA secret, and active browser sessions will be preserved. If you forgot the
+password, want to rotate the password or 2FA secret, change the domain name, or switch between ports 80/443 and a
+Cloudflare tunnel (or update its token), answer "N" to "Keep these settings?" during re-configuration (or edit
+"settings.env" directly, for example to also change `TIMEZONE` or clear `PASSWORD_HASH=`) and re-configure the stack.
+Interactive changes are saved back to "settings.env" without resetting `ENCRYPTION_SECRET` or `DATABASE_PASSWORD`.
+Regenerating the password or changing 2FA invalidates existing browser sessions, so log in again in tabs opened before
+the change.
 
-If you want to enable or disable 2FA later, put a Base32 TOTP secret (at least 128 bits, for example generated with
+If you want to provide your own 2FA secret, put a Base32 TOTP secret (at least 128 bits, for example generated with
 `openssl rand -base64 96 | tr -dc 'A-Z2-7' | head -c 32`) into the setting named "TOTP" or leave it empty to disable
 2FA, and re-configure the stack. Existing "settings.env" files containing a legacy "USERNAME" setting continue to work
 without changes.
 
-If you want to switch between opening the ports 80 and 443 and using a Cloudflare tunnel, put the token of the tunnel
-into the setting named "TUNNEL" to use the tunnel or leave that setting empty to open the ports, and re-configure the
-stack. If your "settings.env" was created before this setting appeared, add the line "TUNNEL=" to it. Note that a tunnel
-requires a public domain name, it cannot be used with localhost.
+When switching to a Cloudflare tunnel (interactively or by setting "TUNNEL" in "settings.env"), add a public hostname
+pointing to HTTP "caddy:80" in the Cloudflare dashboard after the stack starts and the connector appears online. Note
+that a tunnel requires a public domain name and cannot be used with localhost.
 
 If you want to create a backup of the database, you can do it by running the following command (the backup is
 readable by you only, keep it that way, and keep a copy of "settings.env" with it because OAuth tokens are encrypted
