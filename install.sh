@@ -202,6 +202,10 @@ if test -e "${SERVICES}" && test ! -s "${DATABASE}"; then
   fi
 fi
 
+# Bind localhost deployments to loopback only
+BIND=""
+test "${DOMAIN}" != "localhost" || BIND="127.0.0.1:"
+
 # Generate a stack file atomically so an error cannot truncate an existing one
 cat >"${SERVICES}.part" <<EOL
 x-logging: &logging
@@ -217,12 +221,13 @@ services:${TUNNEL:+
     <<: *logging
     command: tunnel --no-autoupdate run
     environment:
-      - $(yaml_env TUNNEL_TOKEN "${TUNNEL}")}
+      - $(yaml_env TUNNEL_TOKEN "${TUNNEL}")
+      - TUNNEL_POST_QUANTUM=true}
   caddy:
     image: caddy:2-alpine
     restart: always
     <<: *logging
-    ${TUNNEL:+#}ports: ["80:80", "443:443"]
+    ${TUNNEL:+#}ports: ["${BIND}80:80", "${BIND}443:443"]
     volumes:
       - caddy-conf:/etc/caddy
       - caddy-data:/data
@@ -258,7 +263,7 @@ services:${TUNNEL:+
       - GF_AUTH_DISABLE_LOGIN_FORM=true
       - GF_AUTH_ANONYMOUS_ENABLED=true
       - GF_SERVER_DOMAIN=${DOMAIN}
-      - GF_SERVER_ROOT_URL=%(protocol)s://%(domain)s/grafana
+      - GF_SERVER_ROOT_URL=https://%(domain)s/grafana/
     volumes:
       - grafana:/var/lib/grafana
   database:
@@ -291,16 +296,35 @@ PASSWORD="$(rand 30)"
 SESSION="$(rand 50)"
 HASH="$(printf '%s\n' "${PASSWORD}" | docker run --rm --interactive caddy:2-alpine caddy hash-password)"
 
+# Prepare optional Caddy blocks for Cloudflare tunnel and HSTS
+CADDY_GLOBAL=""
+if test -n "${TUNNEL}"; then
+  CADDY_GLOBAL="{
+  servers {
+    trusted_proxies static private_ranges
+    client_ip_headers Cf-Connecting-Ip X-Forwarded-For
+  }
+}
+"
+fi
+HSTS=""
+test "${DOMAIN}" = "localhost" || HSTS=$'\n      Strict-Transport-Security "max-age=31536000; includeSubDomains"'
+
 # Generate a Caddyfile, secrets are passed through stdin to keep them out of the process list,
 # a one-off container is used because it does not publish the ports of the service
-docker compose --file "${SERVICES}" run --rm -T caddy sh -c "cat > /etc/caddy/Caddyfile" <<EOL
-${TUNNEL:+http://}${DOMAIN} {
+docker compose --file "${SERVICES}" run --rm -T --no-deps caddy sh -c "umask 077 && cat > /etc/caddy/Caddyfile && chmod 600 /etc/caddy/Caddyfile" <<EOL
+${CADDY_GLOBAL}${TUNNEL:+http://}${DOMAIN} {
   route {${TUNNEL:+
     # Cloudflare terminates TLS in front of the tunnel but does not force HTTPS
     # by default, so redirect the plain HTTP visitors before they are asked for
     # the password. Only cloudflared reaches this port, its header is trusted
     @insecure header X-Forwarded-Proto http
     redir @insecure https://{host"}"{uri"}" 308}
+    header {
+      X-Content-Type-Options nosniff
+      X-Frame-Options SAMEORIGIN
+      Referrer-Policy strict-origin-when-cross-origin${HSTS}
+    }
     # WebKit does not send Basic Auth credentials on WebSocket handshakes
     # (https://bugs.webkit.org/show_bug.cgi?id=80362), so only handshakes of
     # the known endpoints are authenticated by the cookie issued below, any
@@ -320,10 +344,24 @@ ${TUNNEL:+http://}${DOMAIN} {
     @unauthorized not header_regexp Cookie "(^|;\s*)caddy_session=${SESSION}(\s*;|\$)"
     header @unauthorized +Set-Cookie "caddy_session=${SESSION}; Secure; HttpOnly; SameSite=Lax; Path=/"
     encode zstd gzip
-    handle_path /grafana* {
-      reverse_proxy grafana:3000
+    @grafana_query {
+      path /grafana
+      expression "{query} != ''"
     }
-    reverse_proxy teslamate:4000
+    redir @grafana_query /grafana/?{query} 308
+    redir /grafana /grafana/ 308
+    handle_path /grafana/* {
+      reverse_proxy grafana:3000 {
+        header_down -X-Content-Type-Options
+        header_down -X-Frame-Options
+        header_down -Referrer-Policy
+      }
+    }
+    reverse_proxy teslamate:4000 {
+      header_down -X-Content-Type-Options
+      header_down -X-Frame-Options
+      header_down -Referrer-Policy
+    }
   }
 }
 EOL
