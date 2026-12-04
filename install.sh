@@ -6,8 +6,10 @@ SETTINGS="${PWD}/settings.env"
 SERVICES="${PWD}/services.yml"
 DATABASE="${PWD}/database.tmp"
 POSTGRES=18
+LOCK="ghcr.io/no-such/lock:latest"
 DOMAIN_RE='^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+([a-z]{2,}|xn--[a-z0-9-]*[a-z0-9])$'
 TUNNEL_RE='^[A-Za-z0-9][A-Za-z0-9._+/=-]*$'
+TOTP_RE='^[A-Z2-7]{26,}$'
 
 ORIG_STTY=""
 test ! -t 0 || ORIG_STTY="$(stty -g 2>/dev/null || true)"
@@ -146,8 +148,10 @@ and copy the token of the tunnel"$'\n'
   else
     DOMAIN="localhost"
   fi
-  prompt "Specify a username for accessing TeslaMate"
-  USERNAME="${REPLY}"
+  if confirm "Do you want to enable 2FA (TOTP)?"; then
+    TOTP="$(rand 32 'A-Z2-7')" || die "Failed to generate secrets"
+    test "${#TOTP}" -eq 32 || die "Failed to generate secrets"
+  fi
   ENCRYPTION_SECRET="$(rand 50)" || die "Failed to generate secrets"
   DATABASE_PASSWORD="$(rand 50)" || die "Failed to generate secrets"
   test "${#ENCRYPTION_SECRET}" -eq 50 && test "${#DATABASE_PASSWORD}" -eq 50 || die "Failed to generate secrets"
@@ -155,9 +159,10 @@ and copy the token of the tunnel"$'\n'
 # Following settings can be changed:
 TIMEZONE=Europe/Minsk
 DOMAIN=${DOMAIN}
-USERNAME=${USERNAME}
 # A token of a Cloudflare tunnel, when it is empty the ports 80 and 443 are published:
 TUNNEL=${TUNNEL-}
+# A Base32 TOTP secret (>= 128 bits), when it is empty 2FA is disabled:
+TOTP=${TOTP-}
 
 # Changing following settings can damage the stack:
 TESLA_API_HOST=${API_HOST}
@@ -167,11 +172,13 @@ DATABASE_PASSWORD=${DATABASE_PASSWORD}
 EOL
   mv "${SETTINGS}.part" "${SETTINGS}"
 
-# Read the config, configs generated earlier have no tunnel
+# Read the config, configs generated earlier have no tunnel or totp
 fi; source "${SETTINGS}"
 TIMEZONE="${TIMEZONE:-Europe/Minsk}"
 DOMAIN="$(normalize_domain "${DOMAIN-}")"
 TUNNEL="$(trim "${TUNNEL-}")"
+TOTP="$(printf '%s' "$(trim "${TOTP-}")" | LC_ALL=C tr '[:lower:]' '[:upper:]' | tr -d ' \t-')"
+while [[ "${TOTP}" == *= ]]; do TOTP="${TOTP%=}"; done
 TESLA_API_HOST="$(trim "${TESLA_API_HOST-}")"
 TESLA_API_HOST="${TESLA_API_HOST:-https://owner-api.teslamotors.com}"
 TESLA_WSS_HOST="$(trim "${TESLA_WSS_HOST-}")"
@@ -181,6 +188,10 @@ TESLA_WSS_HOST="${TESLA_WSS_HOST:-wss://streaming.vn.teslamotors.com}"
 test "${DOMAIN}" = "localhost" || [[ "${DOMAIN}" =~ $DOMAIN_RE ]] || die "Invalid DOMAIN in ${SETTINGS}"
 test -z "${TUNNEL}" || test "${DOMAIN}" != "localhost" || die "Cloudflare tunnel cannot be used with localhost"
 test -z "${TUNNEL}" || [[ "${TUNNEL}" =~ $TUNNEL_RE ]] || die "Invalid TUNNEL in ${SETTINGS}"
+if test -n "${TOTP}"; then
+  [[ "${TOTP}" =~ $TOTP_RE ]] && test $(( ${#TOTP} % 8 )) -ne 1 && test $(( ${#TOTP} % 8 )) -ne 3 && test $(( ${#TOTP} % 8 )) -ne 6 \
+    || die "Invalid TOTP in ${SETTINGS} (must be Base32, at least 128 bits)"
+fi
 test -n "${ENCRYPTION_SECRET-}" && test -n "${DATABASE_PASSWORD-}" || die "Missing ENCRYPTION_SECRET or DATABASE_PASSWORD in ${SETTINGS}"
 
 # Fail fast if an invalid or empty backup path was placed manually
@@ -224,7 +235,7 @@ services:${TUNNEL:+
       - $(yaml_env TUNNEL_TOKEN "${TUNNEL}")
       - TUNNEL_POST_QUANTUM=true}
   caddy:
-    image: caddy:2-alpine
+    image: ${LOCK}
     restart: always
     <<: *logging
     ${TUNNEL:+#}ports: ["${BIND}80:80", "${BIND}443:443"]
@@ -291,10 +302,9 @@ test ! -e "${DATABASE}" || chmod 600 "${DATABASE}"
 # Update the stack
 docker compose --file "${SERVICES}" pull
 
-# Generate a password, a session token and a password hash
-PASSWORD="$(rand 30)"
-SESSION="$(rand 50)"
-HASH="$(printf '%s\n' "${PASSWORD}" | docker run --rm --interactive caddy:2-alpine caddy hash-password)"
+# Generate a password and an Argon2id password hash
+PASSWORD="$(rand 30)" || die "Failed to generate secrets"
+HASH="$(printf '%s\n' "${PASSWORD}" | docker run --rm --interactive "${LOCK}" caddy hash-password --algorithm argon2id)"
 
 # Prepare optional Caddy blocks for Cloudflare tunnel and HSTS
 CADDY_GLOBAL=""
@@ -308,60 +318,40 @@ if test -n "${TUNNEL}"; then
 "
 fi
 HSTS=""
-test "${DOMAIN}" = "localhost" || HSTS=$'\n      Strict-Transport-Security "max-age=31536000; includeSubDomains"'
+test "${DOMAIN}" = "localhost" || HSTS=$'\n    Strict-Transport-Security "max-age=31536000; includeSubDomains"'
 
 # Generate a Caddyfile, secrets are passed through stdin to keep them out of the process list,
 # a one-off container is used because it does not publish the ports of the service
 docker compose --file "${SERVICES}" run --rm -T --no-deps caddy sh -c "umask 077 && cat > /etc/caddy/Caddyfile && chmod 600 /etc/caddy/Caddyfile" <<EOL
 ${CADDY_GLOBAL}${TUNNEL:+http://}${DOMAIN} {
-  route {${TUNNEL:+
-    # Cloudflare terminates TLS in front of the tunnel but does not force HTTPS
-    # by default, so redirect the plain HTTP visitors before they are asked for
-    # the password. Only cloudflared reaches this port, its header is trusted
-    @insecure header X-Forwarded-Proto http
-    redir @insecure https://{host"}"{uri"}" 308}
-    header {
-      X-Content-Type-Options nosniff
-      X-Frame-Options SAMEORIGIN
-      Referrer-Policy strict-origin-when-cross-origin${HSTS}
-    }
-    # WebKit does not send Basic Auth credentials on WebSocket handshakes
-    # (https://bugs.webkit.org/show_bug.cgi?id=80362), so only handshakes of
-    # the known endpoints are authenticated by the cookie issued below, any
-    # other request is always authenticated by the password. The route block
-    # keeps basic_auth ahead of the header directive, otherwise the default
-    # order applies and the cookie leaks in unauthorized responses
-    @unauthenticated {
-      not {
-        path /live/websocket /grafana/api/live/ws
-        header Upgrade websocket
-        header_regexp Cookie "(^|;\s*)caddy_session=${SESSION}(\s*;|\$)"
-      }
-    }
-    basic_auth @unauthenticated {
-      ${USERNAME} ${HASH}
-    }
-    @unauthorized not header_regexp Cookie "(^|;\s*)caddy_session=${SESSION}(\s*;|\$)"
-    header @unauthorized +Set-Cookie "caddy_session=${SESSION}; Secure; HttpOnly; SameSite=Lax; Path=/"
-    encode zstd gzip
-    @grafana_query {
-      path /grafana
-      expression "{query} != ''"
-    }
-    redir @grafana_query /grafana/?{query} 308
-    redir /grafana /grafana/ 308
-    handle_path /grafana/* {
-      reverse_proxy grafana:3000 {
-        header_down -X-Content-Type-Options
-        header_down -X-Frame-Options
-        header_down -Referrer-Policy
-      }
-    }
-    reverse_proxy teslamate:4000 {
+  lock {
+    password ${HASH}${TOTP:+
+    totp ${TOTP}}
+    title TeslaMate
+  }
+  header {
+    X-Content-Type-Options nosniff
+    X-Frame-Options SAMEORIGIN
+    Referrer-Policy strict-origin-when-cross-origin${HSTS}
+  }
+  encode zstd gzip
+  @grafana_query {
+    path /grafana
+    expression "{query} != ''"
+  }
+  redir @grafana_query /grafana/?{query} 308
+  redir /grafana /grafana/ 308
+  handle_path /grafana/* {
+    reverse_proxy grafana:3000 {
       header_down -X-Content-Type-Options
       header_down -X-Frame-Options
       header_down -Referrer-Policy
     }
+  }
+  reverse_proxy teslamate:4000 {
+    header_down -X-Content-Type-Options
+    header_down -X-Frame-Options
+    header_down -Referrer-Policy
   }
 }
 EOL
@@ -390,16 +380,15 @@ docker image prune --force || true
 # Show next instructions
 style 2 "
 Save the following credentials, they will be used to log in to TeslaMate:
-– a username \"${USERNAME}\" (was specified by you),
-– a password \"${PASSWORD}\" (was generated automatically).
+– a password \"${PASSWORD}\" (was generated automatically)${TOTP:+,
+– a 2FA (TOTP) secret \"${TOTP}\"}.
 
 If it is a fresh installation, do the following additional steps:
-1. Go to https://${DOMAIN}/ with your browser, log in with the username \
-and the password mentioned above if needed, specify an access token and \
-a refresh token which can be generated with an application named Auth my \
-Tesla, and click \"Sign in\".
-2. Go to https://${DOMAIN}/settings with your browser, log in with the \
-username and the password mentioned above if needed, and specify URLs:
+1. Go to https://${DOMAIN}/ with your browser, log in with the password \
+mentioned above${TOTP:+ and a 6-digit TOTP code}, specify an access token and \
+a refresh token generated with \"Auth app for Tesla\" or \"Tesla Auth\" \
+(https://docs.teslamate.org/docs/faq/#how-to-generate-your-own-tokens), and click \"Sign in\".
+2. Go to https://${DOMAIN}/settings with your browser and specify URLs:
 – \"https://${DOMAIN}\" as URL for the web app,
 – \"https://${DOMAIN}/grafana\" as URL for the dashboards.${TUNNEL:+
 

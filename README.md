@@ -1,10 +1,10 @@
 # Easy TeslaMate
 
 This tool allows you to quickly set up a stack for [TeslaMate](https://github.com/teslamate-org/teslamate) with
-the following features (tested on MacOS and Ubuntu):
+the following features (tested on macOS and Ubuntu):
 
 - automatic HTTPS for localhost and a public server with compression (Zstd/Gzip),
-- automatic password generation and only one long password (30 characters),
+- automatic password generation (30 characters, no username) with optional 2FA (TOTP) via [Lock](https://github.com/no-such/lock),
 - only the necessary containers (for example, MQTT is disabled),
 - optional Cloudflare tunnel instead of opening the ports 80 and 443,
 - support for Chinese vehicles.
@@ -18,13 +18,15 @@ teslamate.example.com works, but teslamate.home.example.com does not.*
 
 ## Installation
 
-1. If you chose to host TeslaMate on a public server, connect to this server via SSH, log in as root if needed, and
+1. If you choose to host TeslaMate on a public server, connect to this server via SSH, log in as root if needed, and
    upgrade the server in order to have the latest packages and security updates. For example, on Ubuntu, you can do this
    by running:
    ```
    sudo --login
    apt update && apt upgrade -y
    ```
+   On macOS, install and start Docker Desktop (enable Settings – Advanced – "Allow privileged port mapping" for
+   `localhost` ports 80/443) or Colima before running this tool.
 
 2. Make the directory where you want to install TeslaMate, for example:
    ```
@@ -32,10 +34,11 @@ teslamate.example.com works, but teslamate.home.example.com does not.*
    ```
 
 3. If you want to use a Cloudflare tunnel, create it before the installation: in the Cloudflare dashboard, go to "Zero
-   Trust" – "Networks" – "Tunnels", create a tunnel of the type "Cloudflared", add a public hostname with your domain
-   name (a subdomain, if any, goes to "Subdomain"), the type "HTTP" and the URL "caddy:80", and copy the token of
-   the tunnel (the long string after "--token" in the shown command). Do not run that command, the tunnel will be
-   run by this tool. The tunnel stays offline until the installation is finished.
+   Trust" – "Networks" – "Connectors" (previously "Tunnels"), create a tunnel of the type "Cloudflared", add a public
+   hostname with your domain name (a subdomain, if any, goes to "Subdomain"), the type "HTTP" and the URL "caddy:80",
+   and copy the token of the tunnel (the long string after "--token" in the shown command). Do not run that command,
+   the tunnel will be run by this tool. Ensure the domain's Cloudflare SSL/TLS mode is set to "Full" or "Full (Strict)"
+   (not "Off"). The tunnel stays offline until the installation is finished.
 
 4. If you have the backup of the database, copy the backup named as "database.tmp" to the directory:
    ```
@@ -45,24 +48,38 @@ teslamate.example.com works, but teslamate.home.example.com does not.*
 5. Go to a directory where you want to install TeslaMate and configure the stack:
    ```
    cd ~/teslamate
-   bash -c "$(curl -sSL https://github.com/no-such/teslamate/raw/master/install.sh)"
+   bash -c "$(curl -fsSL https://github.com/no-such/teslamate/raw/master/install.sh)"
    ```
 
 The file structure created by this tool during installation is as follows:
 
 ```
-/
+~/teslamate/
 ├── settings.env  (different settings)
 └── services.yml  (stack of containers)
 ```
 
+*Note for `localhost` HTTPS:* Caddy uses an internal self-signed CA for `localhost`; browsers (especially Safari) may
+block WebSockets (`wss://localhost`) until that CA is trusted. Export it with
+`docker compose --file services.yml cp caddy:/data/caddy/pki/authorities/local/root.crt ./caddy-local-root.crt` and
+trust it: on macOS run
+`sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ./caddy-local-root.crt` (or set
+"Always Trust" in Keychain Access) and restart the browser; on Linux desktop, also import it into your browser's
+certificate authorities.
+
 ## Maintenance
 
-If you want to change the domain name (when you host TeslaMate on a public server), username, timezone, or the way the
+If you want to change the domain name (when you host TeslaMate on a public server), timezone, 2FA, or the way the
 traffic reaches the server, just edit the file named "settings.env", and re-configure the stack as shown in the last
 step of the installation instructions. If you want to upgrade the stack, just re-configure the stack. If you forgot the
 password, just re-configure the stack and a new password will be generated. Note that re-configuring the stack always
-generates a new password, so log in again in the browser tabs which were opened before it.
+generates a new password and invalidates existing sessions, so log in again in the browser tabs which were opened before
+it.
+
+If you want to enable or disable 2FA later, put a Base32 TOTP secret (at least 128 bits, for example generated with
+`openssl rand -base64 96 | tr -dc 'A-Z2-7' | head -c 32`) into the setting named "TOTP" or leave it empty to disable
+2FA, and re-configure the stack. Existing "settings.env" files containing a legacy "USERNAME" setting continue to work
+without changes.
 
 If you want to switch between opening the ports 80 and 443 and using a Cloudflare tunnel, put the token of the tunnel
 into the setting named "TUNNEL" to use the tunnel or leave that setting empty to open the ports, and re-configure the
@@ -81,5 +98,5 @@ next re-configuration of the stack).
 ## Uninstallation
 
 If you want to uninstall the stack, just down the stack and remove volumes by the following command and then remove the
-directory where you installed TeslaMate: ```docker compose --file services.yml down --volumes``` If you used a
-Cloudflare tunnel, also delete that tunnel in the Cloudflare dashboard.
+directory where you installed TeslaMate: `docker compose --file services.yml down --volumes --remove-orphans` If you
+used a Cloudflare tunnel, also delete that tunnel in the Cloudflare dashboard.
