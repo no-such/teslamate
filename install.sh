@@ -37,8 +37,16 @@ function rand() {
   openssl rand -base64 "${1}" | tr -dc 'A-Za-z0-9' | head -c "${1}"
 }
 
+function yaml_val() {
+  local d='$' dd='$$' sq="'" v="${1}"
+  v="${v//${d}/${dd}}"
+  printf "'%s'" "${v//${sq}/${sq}${sq}}"
+}
+
 # Install Docker if missing
 command -v docker &>/dev/null || curl -fsSL https://get.docker.com | sh
+
+umask 077
 
 # Generate a config if missing
 if test ! -e "${SETTINGS}"; then
@@ -55,7 +63,7 @@ if test ! -e "${SETTINGS}"; then
     DOMAIN="localhost"
   fi
   prompt "Specify a username for accessing TeslaMate" && USERNAME="${REPLY}"
-  cat >"${SETTINGS}" <<EOL
+  cat >"${SETTINGS}.part" <<EOL
 # Following settings can be changed:
 TIMEZONE=Europe/Minsk
 DOMAIN=${DOMAIN}
@@ -67,6 +75,7 @@ TESLA_WSS_HOST=${WSS_HOST}
 ENCRYPTION_SECRET=$(rand 50)
 DATABASE_PASSWORD=$(rand 50)
 EOL
+  mv -f -- "${SETTINGS}.part" "${SETTINGS}"
 
 # Read the config
 fi; source "${SETTINGS}"
@@ -83,66 +92,80 @@ if test -e "${SERVICES}"; then
   }
 fi
 
-# Generate a stack file
-cat >"${SERVICES}" <<EOL
+BIND=""
+test "${DOMAIN}" != "localhost" || BIND="127.0.0.1:"
+
+# Generate a hardened stack file atomically
+cat >"${SERVICES}.part" <<EOL
+x-service: &service
+  restart: always
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+x-db-env: &db-env
+  DATABASE_HOST: database
+  DATABASE_NAME: teslamate
+  DATABASE_USER: teslamate
+  DATABASE_PASS: $(yaml_val "${DATABASE_PASSWORD}")
+networks:
+  backend: { internal: true }
+  frontend:
 services:
   caddy:
+    <<: *service
     image: caddy:2-alpine
-    restart: always
-    ports:
-      - "80:80"
-      - "443:443"
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    networks: [backend, frontend]
+    ports: ["${BIND}80:80", "${BIND}443:443"]
     volumes:
       - caddy-conf:/etc/caddy
       - caddy-data:/data
   teslamate:
+    <<: *service
     image: teslamate/teslamate:latest
-    restart: always
-    depends_on:
-      - database
+    cap_drop: [ALL]
+    networks: [backend, frontend]
+    depends_on: [database]
     environment:
-      - DATABASE_HOST=database
-      - DATABASE_NAME=teslamate
-      - DATABASE_USER=teslamate
-      - DATABASE_PASS=${DATABASE_PASSWORD}
-      - ENCRYPTION_KEY=${ENCRYPTION_SECRET}
-      - VIRTUAL_HOST=${DOMAIN}
-      - TZ=${TIMEZONE}
-      - TESLA_API_HOST=${TESLA_API_HOST}
-      - TESLA_WSS_HOST=${TESLA_WSS_HOST}
-      - CHECK_ORIGIN=true
-      - DISABLE_MQTT=true
-    cap_drop:
-      - all
+      <<: *db-env
+      ENCRYPTION_KEY: $(yaml_val "${ENCRYPTION_SECRET}")
+      VIRTUAL_HOST: ${DOMAIN}
+      TZ: $(yaml_val "${TIMEZONE}")
+      TESLA_API_HOST: $(yaml_val "${TESLA_API_HOST}")
+      TESLA_WSS_HOST: $(yaml_val "${TESLA_WSS_HOST}")
+      CHECK_ORIGIN: "true"
+      DISABLE_MQTT: "true"
   grafana:
+    <<: *service
     image: teslamate/grafana:latest
-    restart: always
+    cap_drop: [ALL]
+    networks: [backend]
     environment:
-      - DATABASE_HOST=database
-      - DATABASE_NAME=teslamate
-      - DATABASE_USER=teslamate
-      - DATABASE_PASS=${DATABASE_PASSWORD}
-      - GF_AUTH_DISABLE_LOGIN_FORM=true
-      - GF_AUTH_ANONYMOUS_ENABLED=true
-      - GF_SERVER_DOMAIN=${DOMAIN}
-      - GF_SERVER_ROOT_URL=https://%(domain)s/grafana/
-    volumes:
-      - grafana:/var/lib/grafana
+      <<: *db-env
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_SERVER_DOMAIN: ${DOMAIN}
+      GF_SERVER_ROOT_URL: https://%(domain)s/grafana/
+    volumes: [grafana:/var/lib/grafana]
   database:
+    <<: *service
     image: postgres:${POSTGRES}
-    restart: always
+    networks: [backend]
     environment:
-      - POSTGRES_DB=teslamate
-      - POSTGRES_USER=teslamate
-      - POSTGRES_PASSWORD=${DATABASE_PASSWORD}
-    volumes:
-      - database:/var/lib/postgresql
+      POSTGRES_DB: teslamate
+      POSTGRES_USER: teslamate
+      POSTGRES_PASSWORD: $(yaml_val "${DATABASE_PASSWORD}")
+    volumes: [database:/var/lib/postgresql]
 volumes:
   caddy-conf:
   caddy-data:
   grafana:
   database:
 EOL
+mv -f -- "${SERVICES}.part" "${SERVICES}"
+chmod -- 600 "${SETTINGS}" "${SERVICES}"
 
 # Update the stack
 docker compose --file "${SERVICES}" pull
@@ -155,7 +178,7 @@ test "${DOMAIN}" = "localhost" || HSTS=$'\n    Strict-Transport-Security "max-ag
 
 # Generate a Caddyfile
 docker compose --file "${SERVICES}" up --detach caddy
-docker compose --file "${SERVICES}" exec -T caddy sh -c "cat > /etc/caddy/Caddyfile <<'EOF'
+docker compose --file "${SERVICES}" exec -T caddy sh -c "umask 077 && cat > /etc/caddy/Caddyfile <<'EOF'
 ${DOMAIN} {
   basic_auth {
     ${USERNAME} $(docker run --rm caddy:2-alpine caddy hash-password -p "${PASSWORD}")
@@ -218,3 +241,5 @@ username and the password mentioned above if needed, and specify URLs:
 – \"https://${DOMAIN}/grafana\" as URL for the dashboards.
 
 Enjoy using TeslaMate!\n"
+
+docker image prune --force &>/dev/null || :
