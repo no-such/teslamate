@@ -1,5 +1,14 @@
-# Git
-.git
+# OS
+.DS_Store
 
-# Idea
-.idea/*
+# IDE
+.idea/
+
+# Runtime files
+settings.env
+services.yml
+database.tmp
+database.bck
+database.bck.tmp
+caddy-local-root.crt
+.teslamate.*
