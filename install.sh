@@ -8,6 +8,7 @@ SETTINGS="${PWD}/settings.env"
 SERVICES="${PWD}/services.yml"
 DATABASE="${PWD}/database.tmp"
 POSTGRES=18
+TUNNEL_RE='^[A-Za-z0-9][A-Za-z0-9._+/=-]*$'
 
 function style() {
   local msg && msg="$(tput setaf "${1}")${2}"
@@ -43,12 +44,32 @@ function yaml_val() {
   printf "'%s'" "${v//${sq}/${sq}${sq}}"
 }
 
+function ask_tunnel() {
+  if ! confirm "Do you want to use a Cloudflare tunnel instead of opening ports 80 and 443?"; then
+    TUNNEL=""
+    return 0
+  fi
+  style 3 "Create a tunnel in the Cloudflare dashboard (Zero Trust – Networks – Connectors) and copy its token. Do not add a public hostname yet: you will add it after the stack starts and the connector appears online.\n"
+  while :; do
+    prompt "Specify a token of the tunnel"
+    TUNNEL="${REPLY##* }"
+    TUNNEL="${TUNNEL#--token=}"
+    TUNNEL="${TUNNEL#[\"\']}"
+    TUNNEL="${TUNNEL%[\"\']}"
+    if [[ "${TUNNEL}" =~ ${TUNNEL_RE} ]]; then
+      return 0
+    fi
+    style 1 "Invalid tunnel token (paste only the token string)\n"
+  done
+}
+
 # Install Docker if missing
 command -v docker &>/dev/null || curl -fsSL https://get.docker.com | sh
 
 umask 077
 
 # Generate a config if missing
+TUNNEL=""
 if test ! -e "${SETTINGS}"; then
   if confirm "Is your Tesla for the Chinese market?"; then
     API_HOST="https://owner-api.vn.cloud.tesla.cn"
@@ -59,6 +80,7 @@ if test ! -e "${SETTINGS}"; then
   fi
   if confirm "Do you want to host TeslaMate on a public server?"; then
     prompt "Specify a domain name pointing to this server" && DOMAIN="${REPLY}"
+    ask_tunnel
   else
     DOMAIN="localhost"
   fi
@@ -67,6 +89,8 @@ if test ! -e "${SETTINGS}"; then
 # Following settings can be changed:
 TIMEZONE=Europe/Minsk
 DOMAIN=${DOMAIN}
+# A token of a Cloudflare tunnel, when it is empty the ports 80 and 443 are published:
+TUNNEL=${TUNNEL}
 USERNAME=${USERNAME}
 
 # Changing following settings can damage the stack:
@@ -79,6 +103,7 @@ EOL
 
 # Read the config
 fi; source "${SETTINGS}"
+TUNNEL="${TUNNEL-}"
 TESLA_API_HOST="${TESLA_API_HOST:-https://owner-api.teslamotors.com}"
 TESLA_WSS_HOST="${TESLA_WSS_HOST:-wss://streaming.vn.teslamotors.com}"
 
@@ -94,6 +119,19 @@ fi
 
 BIND=""
 test "${DOMAIN}" != "localhost" || BIND="127.0.0.1:"
+CF_BLOCK=""
+if [[ -n "${TUNNEL}" ]]; then
+  CF_BLOCK="
+  cloudflared:
+    <<: *service
+    image: cloudflare/cloudflared:latest
+    cap_drop: [ALL]
+    networks: [frontend]
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: $(yaml_val "${TUNNEL}")
+      TUNNEL_POST_QUANTUM: \"true\""
+fi
 
 # Generate a hardened stack file atomically
 cat >"${SERVICES}.part" <<EOL
@@ -111,14 +149,14 @@ x-db-env: &db-env
 networks:
   backend: { internal: true }
   frontend:
-services:
+services:${CF_BLOCK}
   caddy:
     <<: *service
     image: caddy:2-alpine
     cap_drop: [ALL]
     cap_add: [NET_BIND_SERVICE]
     networks: [backend, frontend]
-    ports: ["${BIND}80:80", "${BIND}443:443"]
+    ${TUNNEL:+#}ports: ["${BIND}80:80", "${BIND}443:443"]
     volumes:
       - caddy-conf:/etc/caddy
       - caddy-data:/data
@@ -173,13 +211,15 @@ docker compose --file "${SERVICES}" pull
 # Generate a password
 PASSWORD="$(rand 30)"
 
+GLOBAL_BLOCK=""
+[[ -z "${TUNNEL}" ]] || GLOBAL_BLOCK=$'{\n  servers {\n    trusted_proxies static private_ranges\n    client_ip_headers Cf-Connecting-Ip X-Forwarded-For\n  }\n}\n'
 HSTS=""
 test "${DOMAIN}" = "localhost" || HSTS=$'\n    Strict-Transport-Security "max-age=31536000; includeSubDomains"'
 
 # Generate a Caddyfile
 docker compose --file "${SERVICES}" up --detach caddy
 docker compose --file "${SERVICES}" exec -T caddy sh -c "umask 077 && cat > /etc/caddy/Caddyfile <<'EOF'
-${DOMAIN} {
+${GLOBAL_BLOCK}${TUNNEL:+http://}${DOMAIN} {
   basic_auth {
     ${USERNAME} $(docker run --rm caddy:2-alpine caddy hash-password -p "${PASSWORD}")
   }
@@ -225,10 +265,13 @@ fi
 docker compose --file "${SERVICES}" up --detach
 
 # Show next instructions
+TUNNEL_NOTE=""
+[[ -z "${TUNNEL}" ]] || TUNNEL_NOTE=$'\n\n'"In the Cloudflare dashboard, wait for the connector to appear online, then add (or check) a public hostname for \"${DOMAIN}\" pointing to HTTP service \"caddy:80\"."
+
 style 2 "
 Save the following credentials, they will be used to log in to TeslaMate:
 – a username \"${USERNAME}\" (was specified by you),
-– a password \"${PASSWORD}\" (was generated automatically).
+– a password \"${PASSWORD}\" (was generated automatically).${TUNNEL_NOTE}
 
 If it is a fresh installation, do the following additional steps:
 1. Go to https://${DOMAIN}/ with your browser, log in with the username \
