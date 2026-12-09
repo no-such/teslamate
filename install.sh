@@ -235,6 +235,7 @@ dc_f() { local f="${1}"; shift; docker compose --project-directory "${PWD}" --fi
 db_ready() {
   local file="${1:-${SERVICES}}" i
   for (( i = 0; i < 120; i++ )); do
+    (( ${interrupted:-0} == 0 )) || return 1
     if dc_f "${file}" exec -T database pg_isready -h localhost -U teslamate </dev/null &>/dev/null; then
       return 0
     fi
@@ -242,6 +243,99 @@ db_ready() {
   done
   err "The database is not ready, check its logs: docker compose --file services.yml logs database"
   return 1
+}
+
+restore_sql() {
+  local dump="${1}" file="${2}" s
+  dc_f "${file}" up --detach database </dev/null
+  db_ready "${file}" || exit 1
+  dc_f "${file}" exec -T database psql --set ON_ERROR_STOP=1 -U teslamate -d postgres >/dev/null <<'SQL'
+DROP DATABASE IF EXISTS teslamate_restore;
+CREATE DATABASE teslamate_restore OWNER teslamate;
+SQL
+  if ! {
+    dc_f "${file}" exec -T database psql --set ON_ERROR_STOP=1 -U teslamate -d teslamate_restore -c \
+      "CREATE EXTENSION IF NOT EXISTS cube WITH SCHEMA public; CREATE EXTENSION IF NOT EXISTS earthdistance WITH SCHEMA public;" </dev/null >/dev/null \
+    && dc_f "${file}" exec -T database psql --set ON_ERROR_STOP=1 -U teslamate -d teslamate_restore < "${dump}" >/dev/null
+  }; then
+    dc_f "${file}" exec -T database psql -U teslamate -d postgres -c "DROP DATABASE IF EXISTS teslamate_restore;" </dev/null &>/dev/null || :
+    [[ -e "${SERVICES}" ]] || dc_f "${file}" down --remove-orphans </dev/null &>/dev/null || :
+    die "Database restore failed; existing database was not modified. Fix or remove ${dump} before re-running."
+  fi
+  if [[ -e "${SERVICES}" ]]; then
+    for s in teslamate grafana; do dc stop "${s}" </dev/null 2>/dev/null || :; done
+  fi
+  if ! dc_f "${file}" exec -T database psql --set ON_ERROR_STOP=1 -U teslamate -d postgres >/dev/null <<'SQL'; then
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'teslamate') THEN
+    RAISE EXCEPTION 'database teslamate does not exist';
+  END IF;
+END $$;
+DROP DATABASE IF EXISTS teslamate_old;
+SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname IN ('teslamate', 'teslamate_restore') AND pid <> pg_backend_pid();
+ALTER DATABASE teslamate RENAME TO teslamate_old;
+SQL
+    dc_f "${file}" exec -T database psql -U teslamate -d postgres -c "DROP DATABASE IF EXISTS teslamate_restore;" </dev/null &>/dev/null || :
+    [[ ! -e "${SERVICES}" ]] || dc up --detach </dev/null || :
+    die "Database swap failed; existing database was not modified."
+  fi
+  if ! dc_f "${file}" exec -T database psql --set ON_ERROR_STOP=1 -U teslamate -d postgres -c \
+    "ALTER DATABASE teslamate_restore RENAME TO teslamate;" </dev/null >/dev/null; then
+    dc_f "${file}" exec -T database psql -U teslamate -d postgres -c \
+      "ALTER DATABASE teslamate_old RENAME TO teslamate;" </dev/null &>/dev/null || :
+    dc_f "${file}" exec -T database psql -U teslamate -d postgres -c "DROP DATABASE IF EXISTS teslamate_restore;" </dev/null &>/dev/null || :
+    [[ ! -e "${SERVICES}" ]] || dc up --detach </dev/null || :
+    die "Database swap failed; existing database was restored."
+  fi
+  dc_f "${file}" exec -T database psql -U teslamate -d postgres -c "DROP DATABASE IF EXISTS teslamate_old;" </dev/null &>/dev/null || :
+}
+
+upgrade_database() {
+  local old_ver="${1}" dump="${2}" new_svc="${3}" s interrupted=0
+  for s in teslamate grafana database; do dc stop "${s}" </dev/null 2>/dev/null || :; done
+  dc_f "${new_svc}" run --rm -T --no-deps --entrypoint bash database -s <<'SH'
+set -euo pipefail
+shopt -s dotglob nullglob
+[ ! -e /var/lib/postgresql/.old ] || { echo "Found leftover /var/lib/postgresql/.old; resolve manually." >&2; exit 1; }
+mkdir /var/lib/postgresql/.old
+for p in /var/lib/postgresql/*; do
+  [ "${p}" = "/var/lib/postgresql/.old" ] || mv -- "${p}" /var/lib/postgresql/.old/
+done
+SH
+  trap 'interrupted=1' INT TERM
+
+  if dc_f "${new_svc}" up --detach database </dev/null \
+    && (( interrupted == 0 )) \
+    && db_ready "${new_svc}" \
+    && (( interrupted == 0 )) \
+    && dc_f "${new_svc}" exec -T database psql --set ON_ERROR_STOP=1 -U teslamate -d teslamate -c \
+      "CREATE EXTENSION IF NOT EXISTS cube WITH SCHEMA public; CREATE EXTENSION IF NOT EXISTS earthdistance WITH SCHEMA public;" </dev/null >/dev/null \
+    && (( interrupted == 0 )) \
+    && dc_f "${new_svc}" exec -T database psql --set ON_ERROR_STOP=1 -U teslamate -d teslamate < "${dump}" >/dev/null \
+    && (( interrupted == 0 )); then
+    trap '' INT TERM
+    mv -f -- "${new_svc}" "${SERVICES}"
+    rm -f -- "${dump}"
+    dc exec -T database rm -rf -- /var/lib/postgresql/.old </dev/null || warn "Could not remove /var/lib/postgresql/.old"
+    trap 'if [[ -t 2 ]]; then printf "\n" >&2; fi; exit 130' INT
+    trap 'exit 143' TERM
+    return 0
+  fi
+
+  trap '' INT TERM
+  warn "Postgres upgrade restore failed; rolling back to Postgres ${old_ver}..."
+  dc_f "${new_svc}" rm --force --stop database </dev/null 2>/dev/null || :
+  dc_f "${new_svc}" run --rm -T --no-deps --entrypoint bash database -s <<'SH' \
+    || die "CRITICAL: Rollback failed; inspect /var/lib/postgresql/.old manually."
+set -euo pipefail
+shopt -s dotglob nullglob
+for p in /var/lib/postgresql/*; do [ "${p}" = "/var/lib/postgresql/.old" ] || rm -rf -- "${p}"; done
+for p in /var/lib/postgresql/.old/*; do mv -- "${p}" /var/lib/postgresql/; done
+rmdir /var/lib/postgresql/.old
+SH
+  dc up --detach </dev/null || warn "Previous database was rolled back, but restarting the stack failed."
+  die "Previous Postgres ${old_ver} database was restored."
 }
 
 cleanup() {
@@ -467,18 +561,34 @@ main() {
     fi
   fi
 
-  # 2. Backup database to upgrade postgres if needed
-  if [[ -e "${SERVICES}" && ! -s "${DATABASE}" ]]; then
-    dc up --detach database </dev/null
-    db_ready || exit 1
-    local old_ver
-    old_ver="$(dc exec -T database pg_config --version </dev/null)"
-    [[ "${old_ver}" =~ [0-9]+ ]] && old_ver="${BASH_REMATCH[0]}" || old_ver=""
-    if [[ -n "${old_ver}" ]] && (( 10#${old_ver} < POSTGRES )); then
-      if (( AUTO_YES == 0 )); then
-        confirm "Upgrading postgres is needed. Would you like to create a backup with old data, upgrade postgres and restore the backup?" || exit 0
-      fi
-      dc exec -T database pg_dump -U teslamate teslamate </dev/null > "${DATABASE}" || { rm -f -- "${DATABASE}"; exit 1; }
+  # 2. Check database backup / Postgres major version
+  if [[ -e "${DATABASE}" ]]; then
+    if [[ ! -f "${DATABASE}" || ! -s "${DATABASE}" ]]; then
+      die "The backup file ${DATABASE} is empty or not a regular file"
+    fi
+    ! grep -Eq -- '^[[:space:]]*\\c(onnect)?[[:space:]]' "${DATABASE}" \
+      || die "Backup must be a single-database pg_dump (no \\connect)"
+  fi
+
+  local old_ver=""
+  if [[ -e "${SERVICES}" ]]; then
+    old_ver="$(dc exec -T database sh -c 'if [ -e /var/lib/postgresql/.old ] || [ -e /var/lib/postgresql/data/.old ]; then echo OLD_LEFTOVER; exit 0; fi; pg_config --version' </dev/null 2>/dev/null || :)"
+    [[ "${old_ver}" != "OLD_LEFTOVER" ]] || die "Found leftover .old in database volume; resolve manually."
+    if [[ -z "${old_ver}" ]]; then
+      dc run --rm -T --no-deps --entrypoint sh database -c \
+        '[ ! -e /var/lib/postgresql/.old ] && [ ! -e /var/lib/postgresql/data/.old ] || { echo "Found leftover .old in database volume; resolve manually." >&2; exit 1; }' </dev/null
+      dc up --detach database </dev/null
+      db_ready || exit 1
+      old_ver="$(dc exec -T database pg_config --version </dev/null)"
+    fi
+    if [[ "${old_ver}" =~ [0-9]+ ]]; then
+      old_ver="${BASH_REMATCH[0]}"
+    else
+      die "Unable to detect Postgres version: ${old_ver}"
+    fi
+    (( 10#${old_ver} <= POSTGRES )) || die "Existing database is Postgres ${old_ver}, newer than supported Postgres ${POSTGRES}"
+    if (( 10#${old_ver} < POSTGRES && AUTO_YES == 0 )) && [[ ! -s "${DATABASE}" ]]; then
+      confirm "Upgrading postgres is needed. Would you like to create a backup with old data, upgrade postgres and restore the backup?" || exit 0
     fi
   fi
 
@@ -492,18 +602,37 @@ main() {
   fi
   render_services "${new_svc}"
   dc_f "${new_svc}" pull </dev/null
-  mv -f -- "${new_svc}" "${SERVICES}"
 
-  # 4. Restore the backup if exists
-  if [[ -s "${DATABASE}" ]]; then
+  # 4. Upgrade or restore database if needed
+  if (( FRESH_INSTALL == 1 )); then
+    local saved_hash="${PASSWORD_HASH}" saved_totp="${TOTP}"
+    PASSWORD_HASH="" TOTP=""
+    write_settings
+    PASSWORD_HASH="${saved_hash}" TOTP="${saved_totp}"
+  fi
+
+  if [[ -e "${SERVICES}" ]] && (( 10#${old_ver} < POSTGRES )); then
+    local dump="${DATABASE}" s
+    if [[ ! -s "${DATABASE}" ]]; then
+      dump="${TMP_DIR}/pg_upgrade.sql"
+      for s in teslamate grafana; do dc stop "${s}" </dev/null 2>/dev/null || :; done
+      if ! dc exec -T database pg_dump -U teslamate teslamate </dev/null > "${dump}" || [[ ! -s "${dump}" ]]; then
+        dc up --detach </dev/null || :
+        die "Database dump failed or produced an empty file"
+      fi
+    else
+      chmod -- 600 "${DATABASE}"
+    fi
+    upgrade_database "${old_ver}" "${dump}" "${new_svc}"
+  elif [[ -s "${DATABASE}" ]]; then
+    local target_svc="${new_svc}"
+    [[ ! -e "${SERVICES}" ]] || target_svc="${SERVICES}"
     chmod -- 600 "${DATABASE}"
-    dc down --volumes grafana database </dev/null
-    dc up --detach database </dev/null
-    db_ready || exit 1
-    dc exec -T database psql --set ON_ERROR_STOP=1 -U teslamate -d teslamate -c \
-      "CREATE EXTENSION IF NOT EXISTS cube WITH SCHEMA public; CREATE EXTENSION IF NOT EXISTS earthdistance WITH SCHEMA public;" </dev/null >/dev/null
-    dc exec -T database psql --set ON_ERROR_STOP=1 -U teslamate -d teslamate < "${DATABASE}" >/dev/null
+    restore_sql "${DATABASE}" "${target_svc}"
+    mv -f -- "${new_svc}" "${SERVICES}"
     rm -f -- "${DATABASE}"
+  else
+    mv -f -- "${new_svc}" "${SERVICES}"
   fi
 
   # 5. Start stack and commit settings
