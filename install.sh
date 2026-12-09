@@ -34,7 +34,7 @@ function confirm() {
 }
 
 function rand() {
-  openssl rand -base64 ${1} | tr -dc 'A-Za-z0-9' | head -c ${1}
+  openssl rand -base64 "${1}" | tr -dc 'A-Za-z0-9' | head -c "${1}"
 }
 
 # Install Docker if missing
@@ -70,6 +70,8 @@ EOL
 
 # Read the config
 fi; source "${SETTINGS}"
+TESLA_API_HOST="${TESLA_API_HOST:-https://owner-api.teslamotors.com}"
+TESLA_WSS_HOST="${TESLA_WSS_HOST:-wss://streaming.vn.teslamotors.com}"
 
 # Backup database to upgrade postgres
 if test -e "${SERVICES}"; then
@@ -106,6 +108,8 @@ services:
       - ENCRYPTION_KEY=${ENCRYPTION_SECRET}
       - VIRTUAL_HOST=${DOMAIN}
       - TZ=${TIMEZONE}
+      - TESLA_API_HOST=${TESLA_API_HOST}
+      - TESLA_WSS_HOST=${TESLA_WSS_HOST}
       - CHECK_ORIGIN=true
       - DISABLE_MQTT=true
     cap_drop:
@@ -121,7 +125,7 @@ services:
       - GF_AUTH_DISABLE_LOGIN_FORM=true
       - GF_AUTH_ANONYMOUS_ENABLED=true
       - GF_SERVER_DOMAIN=${DOMAIN}
-      - GF_SERVER_ROOT_URL=%(protocol)s://%(domain)s/grafana
+      - GF_SERVER_ROOT_URL=https://%(domain)s/grafana/
     volumes:
       - grafana:/var/lib/grafana
   database:
@@ -146,6 +150,9 @@ docker compose --file "${SERVICES}" pull
 # Generate a password
 PASSWORD="$(rand 30)"
 
+HSTS=""
+test "${DOMAIN}" = "localhost" || HSTS=$'\n    Strict-Transport-Security "max-age=31536000; includeSubDomains"'
+
 # Generate a Caddyfile
 docker compose --file "${SERVICES}" up --detach caddy
 docker compose --file "${SERVICES}" exec -T caddy sh -c "cat > /etc/caddy/Caddyfile <<'EOF'
@@ -153,10 +160,29 @@ ${DOMAIN} {
   basic_auth {
     ${USERNAME} $(docker run --rm caddy:2-alpine caddy hash-password -p "${PASSWORD}")
   }
+  header {
+    X-Content-Type-Options nosniff
+    X-Frame-Options SAMEORIGIN
+    Referrer-Policy strict-origin-when-cross-origin${HSTS}
+  }
   encode zstd gzip
-  reverse_proxy teslamate:4000
-  handle_path /grafana* {
-    reverse_proxy grafana:3000
+  @grafana_query {
+    path /grafana
+    expression \"{query} != ''\"
+  }
+  redir @grafana_query /grafana/?{query} 308
+  redir /grafana /grafana/ 308
+  handle_path /grafana/* {
+    reverse_proxy grafana:3000 {
+      header_down -X-Content-Type-Options
+      header_down -X-Frame-Options
+      header_down -Referrer-Policy
+    }
+  }
+  reverse_proxy teslamate:4000 {
+    header_down -X-Content-Type-Options
+    header_down -X-Frame-Options
+    header_down -Referrer-Policy
   }
 }
 EOF"
