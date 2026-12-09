@@ -1,8 +1,15 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 set -o errexit
 set -o pipefail
 set -o nounset
+
+unset LC_ALL
+export LC_COLLATE=C
+
+#############################
+###     Configuration     ###
+#############################
 
 SETTINGS="${PWD}/settings.env"
 SERVICES="${PWD}/services.yml"
@@ -11,57 +18,108 @@ POSTGRES=18
 LOCK="ghcr.io/no-such/lock:latest"
 DEFAULT_API="https://owner-api.teslamotors.com"
 DEFAULT_WSS="wss://streaming.vn.teslamotors.com"
+DOMAIN_RE='^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+([a-z]{2,63}|xn--[a-z0-9-]{0,58}[a-z0-9])$'
 TUNNEL_RE='^[A-Za-z0-9][A-Za-z0-9._+/=-]*$'
 HASH_RE='^[$](argon2id|2[aby])[$][A-Za-z0-9$=,./+_-]+$'
+TOTP_RE='^[A-Z2-7]{26,}$'
+
 AUTO_YES=0
+TMP_DIR=""
 
-while (( $# > 0 )); do
-  case "${1}" in
-    -y|--yes) AUTO_YES=1; shift ;;
-    -h|--help) printf 'Usage: install.sh [-y|--yes] [-h|--help]\n' >&2; exit 0 ;;
-    *) printf 'Unknown option: %s\n' "${1}" >&2; exit 2 ;;
-  esac
-done
+C_RED="" C_GREEN="" C_YELLOW="" C_CYAN="" C_RESET=""
+if [[ -t 2 && -z "${NO_COLOR-}" && -n "${TERM-}" && "${TERM}" != "dumb" ]] \
+  && command -v tput &>/dev/null && tput sgr0 &>/dev/null && tput setaf 1 &>/dev/null; then
+  C_RED="$(tput setaf 1)" C_GREEN="$(tput setaf 2)" C_YELLOW="$(tput setaf 3)" C_CYAN="$(tput setaf 6)" C_RESET="$(tput sgr0)"
+fi
 
-function style() {
-  local msg && msg="$(tput setaf "${1}")${2}"
-  test -z "${3-}" || msg+=" $(tput bold)${3}"
-  echo -e -n "${msg}$(tput sgr0)"
+#######################
+###     Helpers     ###
+#######################
+
+info() { printf '%s%s%s\n' "${C_GREEN}" "${1}" "${C_RESET}" >&2; }
+warn() { printf '%s%s%s\n' "${C_YELLOW}" "${1}" "${C_RESET}" >&2; }
+err()  { printf '%s%s%s\n' "${C_RED}" "${1}" "${C_RESET}" >&2; }
+ask()  { printf '%s%s%s' "${C_CYAN}" "${1}" "${C_RESET}" >&2; }
+die()  { err "${1}"; exit 1; }
+
+trim() {
+  local s="${1}"
+  s="${s#"${s%%[![:space:]]*}"}"
+  printf '%s' "${s%"${s##*[![:space:]]}"}"
 }
 
-function prompt() {
+prompt() {
+  local val=""
   while :; do
-    style 6 "${1} [and press Enter]: "
+    ask "${1} [and press Enter]: "
     if [[ "${2-}" == "-s" && -t 0 ]]; then
-      IFS= read -r -s REPLY
-      printf '\n'
+      IFS= read -r -s val || [[ -n "${val}" ]] || { printf '\n' >&2; die "Interactive input required"; }
+      printf '\n' >&2
     else
-      IFS= read -r REPLY
+      IFS= read -r val || [[ -n "${val}" ]] || { printf '\n' >&2; die "Interactive input required"; }
     fi
-    test -z "${REPLY}" || return 0
+    val="$(trim "${val}")"
+    if [[ -n "${val}" ]]; then
+      REPLY="${val}"
+      return 0
+    fi
   done
 }
 
-function confirm() {
+confirm() {
+  local val=""
   while :; do
-    style 6 "${1} [Y/N] "
-    read -r -s -n 1
-    [[ "${REPLY}" =~ ^y|Y$ ]] && echo "Y" && return 0
-    [[ "${REPLY}" =~ ^n|N$ ]] && echo "N" && return 1
-    style 1 "\nPlease press Y or N\n"
+    ask "${1} [y/n]: "
+    IFS= read -r val || [[ -n "${val}" ]] || { printf '\n' >&2; die "Interactive input required"; }
+    case "$(trim "${val}")" in
+      y|Y) return 0 ;;
+      n|N) return 1 ;;
+      *) err "Please enter y or n" ;;
+    esac
   done
 }
 
-function rand() {
+rand() {
   local len="${1}" charset="${2:-A-Za-z0-9}" out="" chunk=""
   while (( ${#out} < len )); do
-    chunk="$(openssl rand -base64 "$(( len * 3 ))" | LC_ALL=C tr -dc "${charset}")"
+    chunk="$(openssl rand -base64 "$(( len * 3 ))" | LC_ALL=C tr -dc "${charset}")" || die "Failed to generate secrets"
+    [[ -n "${chunk}" ]] || die "Failed to generate secrets"
     out+="${chunk}"
   done
   printf '%s' "${out:0:${len}}"
 }
 
-function env_val() {
+detect_timezone() {
+  local tz="" link=""
+  if [[ -L /etc/localtime ]]; then
+    link="$(readlink /etc/localtime 2>/dev/null || :)"
+    [[ "${link}" != *"/zoneinfo/"* ]] || tz="${link##*/zoneinfo/}"
+  fi
+  if [[ -z "${tz}" && -f /etc/timezone && -r /etc/timezone ]]; then
+    tz="$(trim "$(head -n 1 /etc/timezone)")"
+  fi
+  if [[ "${tz}" =~ ^[A-Za-z0-9._+][A-Za-z0-9._+/-]*$ ]]; then
+    printf '%s' "${tz}"
+  else
+    printf 'UTC'
+  fi
+}
+
+normalize_domain() {
+  local d
+  d="$(printf '%s' "$(trim "${1}")" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+  if [[ "${d}" =~ ^[a-z][a-z0-9+.-]*://(.*)$ ]]; then
+    d="${BASH_REMATCH[1]}"
+  elif [[ "${d}" == //* ]]; then
+    d="${d#//}"
+  fi
+  d="${d%%[/?#]*}"
+  d="${d##*@}"
+  d="${d%%:*}"
+  printf '%s' "${d%.}"
+}
+
+env_val() {
   local sq="'" bs="\\"
   if [[ "${1}" =~ ^[A-Za-z0-9._/:+=-]*$ ]]; then
     printf '%s' "${1}"
@@ -70,14 +128,44 @@ function env_val() {
   fi
 }
 
-function yaml_val() {
+yaml_val() {
   local d='$' dd='$$' sq="'" v="${1}"
   v="${v//${d}/${dd}}"
   printf "'%s'" "${v//${sq}/${sq}${sq}}"
 }
 
-function write_settings() {
-  cat >"${SETTINGS}.part" <<EOL
+load_settings() {
+  local line key val raw
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="$(trim "${line%$'\r'}")"
+    [[ -n "${line}" && "${line}" != \#* ]] || continue
+    [[ "${line}" == *=* ]] || die "Invalid line in ${SETTINGS}"
+    key="$(trim "${line%%=*}")"
+    key="$(trim "${key#export }")"
+    raw="${line#*=}"
+    val="$(trim "${raw}")"
+    if [[ "${val}" == \'* ]]; then
+      [[ "${val}" =~ ^\'(([^\']|\'\\\'\')*)\'([[:space:]]+#.*)?$ ]] || die "Invalid value in ${SETTINGS}"
+      val="$(printf '%s\n' "${BASH_REMATCH[1]}" | sed -e "s/'\\\\''/'/g")"
+    elif [[ "${val}" == \"* ]]; then
+      [[ "${val}" =~ ^\"(([^\"\\]|\\.)*)\"([[:space:]]+#.*)?$ ]] || die "Invalid value in ${SETTINGS}"
+      val="$(printf '%s\n' "${BASH_REMATCH[1]}" | sed -e 's/\\\(["$`\\]\)/\1/g')"
+    elif [[ "${val}" == \#* && "${raw}" != \#* ]]; then
+      val=""
+    else
+      val="$(trim "${val%%[[:space:]]#*}")"
+    fi
+    [[ ! "${val//$'\t'/}" =~ [[:cntrl:]] ]] || die "Invalid control character in ${SETTINGS}"
+    case "${key}" in
+      TIMEZONE|DOMAIN|TUNNEL|PASSWORD_HASH|TOTP|TESLA_API_HOST|TESLA_WSS_HOST|ENCRYPTION_SECRET|DATABASE_PASSWORD)
+        printf -v "${key}" '%s' "${val}" ;;
+    esac
+  done < "${SETTINGS}"
+}
+
+write_settings() {
+  local tmp="${TMP_DIR}/settings.env"
+  cat > "${tmp}" <<EOL
 # Following settings can be changed:
 TIMEZONE=$(env_val "${TIMEZONE}")
 DOMAIN=$(env_val "${DOMAIN}")
@@ -94,25 +182,31 @@ TESLA_WSS_HOST=$(env_val "${TESLA_WSS_HOST}")
 ENCRYPTION_SECRET=$(env_val "${ENCRYPTION_SECRET}")
 DATABASE_PASSWORD=$(env_val "${DATABASE_PASSWORD}")
 EOL
-  mv -f -- "${SETTINGS}.part" "${SETTINGS}"
+  mv -f -- "${tmp}" "${SETTINGS}"
 }
 
-function ask_domain() {
+ask_domain() {
   if ! confirm "Do you want to host TeslaMate on a public server?"; then
     DOMAIN="localhost"
     TUNNEL=""
     return 0
   fi
-  prompt "Specify a domain name pointing to this server"
-  DOMAIN="${REPLY}"
+  while :; do
+    prompt "Specify a domain name pointing to this server"
+    DOMAIN="$(normalize_domain "${REPLY}")"
+    if (( ${#DOMAIN} <= 253 )) && [[ "${DOMAIN}" =~ ${DOMAIN_RE} ]]; then
+      return 0
+    fi
+    err "Invalid domain name"
+  done
 }
 
-function ask_tunnel() {
+ask_tunnel() {
   if ! confirm "Do you want to use a Cloudflare tunnel instead of opening ports 80 and 443?"; then
     TUNNEL=""
     return 0
   fi
-  style 3 "Create a tunnel in the Cloudflare dashboard (Zero Trust – Networks – Connectors) and copy its token. Do not add a public hostname yet: you will add it after the stack starts and the connector appears online.\n"
+  warn "Create a tunnel in the Cloudflare dashboard (Zero Trust – Networks – Connectors) and copy its token. Do not add a public hostname yet: you will add it after the stack starts and the connector appears online."
   while :; do
     prompt "Specify a token of the tunnel" -s
     TUNNEL="${REPLY##* }"
@@ -122,11 +216,11 @@ function ask_tunnel() {
     if [[ "${TUNNEL}" =~ ${TUNNEL_RE} ]]; then
       return 0
     fi
-    style 1 "Invalid tunnel token (paste only the token string)\n"
+    err "Invalid tunnel token (paste only the token string)"
   done
 }
 
-function ask_totp() {
+ask_totp() {
   if confirm "${1:-Do you want to enable 2FA (TOTP)?}"; then
     TOTP="$(rand 32 'A-Z2-7')"
     TOTP_CHANGED=1
@@ -135,7 +229,26 @@ function ask_totp() {
   fi
 }
 
-function render_caddyfile() {
+dc()   { docker compose --project-directory "${PWD}" --file "${SERVICES}" "$@"; }
+dc_f() { local f="${1}"; shift; docker compose --project-directory "${PWD}" --file "${f}" "$@"; }
+
+db_ready() {
+  local file="${1:-${SERVICES}}" i
+  for (( i = 0; i < 120; i++ )); do
+    if dc_f "${file}" exec -T database pg_isready -h localhost -U teslamate </dev/null &>/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  err "The database is not ready, check its logs: docker compose --file services.yml logs database"
+  return 1
+}
+
+cleanup() {
+  [[ -z "${TMP_DIR}" ]] || rm -rf -- "${TMP_DIR:?}"
+}
+
+render_caddyfile() {
   local global_block="" hsts_line=""
   [[ -z "${TUNNEL}" ]] || global_block=$'{\n  servers {\n    trusted_proxies static private_ranges\n    client_ip_headers Cf-Connecting-Ip X-Forwarded-For\n  }\n}\n'
   [[ "${DOMAIN}" == "localhost" ]] || hsts_line=$'\n    Strict-Transport-Security "max-age=31536000; includeSubDomains"'
@@ -174,84 +287,12 @@ ${global_block}${TUNNEL:+http://}${DOMAIN} {
 EOL
 }
 
-# Install Docker if missing
-command -v docker &>/dev/null || curl -fsSL https://get.docker.com | sh
-
-umask 077
-
-TIMEZONE="Europe/Minsk" DOMAIN="" TUNNEL="" PASSWORD="" PASSWORD_HASH="" TOTP=""
-TESLA_API_HOST="${DEFAULT_API}" TESLA_WSS_HOST="${DEFAULT_WSS}" ENCRYPTION_SECRET="" DATABASE_PASSWORD=""
-TOTP_CHANGED=0 FRESH_INSTALL=0 SAVE_SETTINGS=0
-
-if test ! -e "${SETTINGS}"; then
-  (( AUTO_YES == 0 )) || { style 1 "--yes requires an existing ${SETTINGS}\n"; exit 1; }
-  FRESH_INSTALL=1 SAVE_SETTINGS=1
-  if confirm "Is your Tesla for the Chinese market?"; then
-    TESLA_API_HOST="https://owner-api.vn.cloud.tesla.cn"
-    TESLA_WSS_HOST="wss://streaming.vn.cloud.tesla.cn"
-  fi
-  ask_domain
-  [[ "${DOMAIN}" == "localhost" ]] || ask_tunnel
-  ask_totp
-  ENCRYPTION_SECRET="$(rand 50)"
-  DATABASE_PASSWORD="$(rand 50)"
-else
-  source "${SETTINGS}"
-  TUNNEL="${TUNNEL-}"
-  PASSWORD_HASH="${PASSWORD_HASH-}"
-  TOTP="${TOTP-}"
-  TESLA_API_HOST="${TESLA_API_HOST:-${DEFAULT_API}}"
-  TESLA_WSS_HOST="${TESLA_WSS_HOST:-${DEFAULT_WSS}}"
-  if (( AUTO_YES == 0 )); then
-    access_desc="ports 80 and 443" pass_desc="will be generated" totp_desc="disabled"
-    [[ -z "${TUNNEL}" ]] || access_desc="Cloudflare tunnel"
-    [[ -z "${PASSWORD_HASH}" ]] || pass_desc="saved"
-    [[ -z "${TOTP}" ]] || totp_desc="enabled"
-    style 3 "Current settings:
-– domain: ${DOMAIN}
-– access: ${access_desc}
-– password: ${pass_desc}
-– 2FA (TOTP): ${totp_desc}\n"
-    if ! confirm "Keep these settings?"; then
-      confirm "Keep domain \"${DOMAIN}\"?" || ask_domain
-      if [[ "${DOMAIN}" != "localhost" ]]; then
-        { [[ -n "${TUNNEL}" ]] && confirm "Keep current Cloudflare tunnel?"; } || ask_tunnel
-      fi
-      [[ -z "${PASSWORD_HASH}" ]] || confirm "Keep current password (answer n to regenerate)?" || PASSWORD_HASH=""
-      if [[ -n "${TOTP}" ]]; then
-        confirm "Keep current 2FA (TOTP)?" || ask_totp "Do you want to generate a new 2FA (TOTP) secret?"
-      else
-        ask_totp
-      fi
-      SAVE_SETTINGS=1
-    fi
-  fi
-fi
-
-# Backup database to upgrade postgres
-if test -e "${SERVICES}" && test ! -s "${DATABASE}"; then
-  docker compose --file "${SERVICES}" up --detach database && until \
-  docker compose --file "${SERVICES}" exec -T database pg_isready -U teslamate &>/dev/null; do sleep 1; done && \
-  docker compose --file "${SERVICES}" exec -T database pg_config --version | grep -oE '[0-9]+' | head -n1 | grep -vq "${POSTGRES}" && { \
-    confirm "Upgrading postgres is needed. Would you like to create a backup with old data, upgrade postgres and restore the backup?" || exit 0
-    docker compose --file "${SERVICES}" exec -T database pg_dump -U teslamate teslamate > "${DATABASE}" || { rm -f "${DATABASE}"; exit 1; }
-  }
-fi
-
-if [[ -z "${PASSWORD_HASH}" ]]; then
-  PASSWORD="$(rand 30)"
-  docker pull --quiet "${LOCK}" </dev/null >/dev/null
-  PASSWORD_HASH="$(printf '%s\n' "${PASSWORD}" | docker run --rm --interactive --network none --read-only --cap-drop ALL --security-opt no-new-privileges "${LOCK}" caddy hash-password --algorithm argon2id)"
-  [[ "${PASSWORD_HASH}" =~ ${HASH_RE} ]] || { style 1 "Failed to hash password\n"; exit 1; }
-  SAVE_SETTINGS=1
-fi
-
-BIND=""
-[[ "${DOMAIN}" != "localhost" ]] || BIND="127.0.0.1:"
-CADDY_INDENTED="$(render_caddyfile | sed 's/\$/$$/g; s/^/        /')"
-CF_BLOCK=""
-if [[ -n "${TUNNEL}" ]]; then
-  CF_BLOCK="
+render_services() {
+  local bind="" cf_block="" caddy_indented
+  [[ "${DOMAIN}" != "localhost" ]] || bind="127.0.0.1:"
+  caddy_indented="$(render_caddyfile | sed 's/\$/$$/g; s/^/        /')"
+  if [[ -n "${TUNNEL}" ]]; then
+    cf_block="
   cloudflared:
     <<: *service
     image: cloudflare/cloudflared:latest
@@ -261,10 +302,8 @@ if [[ -n "${TUNNEL}" ]]; then
     environment:
       TUNNEL_TOKEN: $(yaml_val "${TUNNEL}")
       TUNNEL_POST_QUANTUM: \"true\""
-fi
-
-# Generate a hardened stack file with inline Caddyfile
-cat >"${SERVICES}.part" <<EOL
+  fi
+  cat > "${1}" <<EOL
 x-service: &service
   restart: always
   security_opt: ["no-new-privileges:true"]
@@ -279,21 +318,21 @@ x-db-env: &db-env
 networks:
   backend: { internal: true }
   frontend:
-services:${CF_BLOCK}
+services:${cf_block}
   caddy:
     <<: *service
     image: ${LOCK}
     cap_drop: [ALL]
     cap_add: [NET_BIND_SERVICE]
     networks: [backend, frontend]
-    ${TUNNEL:+#}ports: ["${BIND}80:80", "${BIND}443:443"]
+    ${TUNNEL:+#}ports: ["${bind}80:80", "${bind}443:443"]
     volumes: [caddy-data:/data]
     entrypoint: ["sh", "-c"]
     command:
       - 'umask 077 && rm -f /tmp/Caddyfile && printf "%s\n" "\$\$CADDYFILE" > /tmp/Caddyfile && unset CADDYFILE && exec caddy run --config /tmp/Caddyfile --adapter caddyfile'
     environment:
       CADDYFILE: |
-${CADDY_INDENTED}
+${caddy_indented}
   teslamate:
     <<: *service
     image: teslamate/teslamate:latest
@@ -335,51 +374,176 @@ volumes:
   grafana:
   database:
 EOL
-mv -f -- "${SERVICES}.part" "${SERVICES}"
-docker compose --file "${SERVICES}" pull
+}
 
-# Restore the backup if exists
-if test -s "${DATABASE}"; then
-  docker compose --file "${SERVICES}" down --volumes grafana database && \
-  docker compose --file "${SERVICES}" up --detach database && until \
-  docker compose --file "${SERVICES}" exec -T database pg_isready -U teslamate &>/dev/null; do sleep 1; done && \
-  docker compose --file "${SERVICES}" exec -T database psql -U teslamate -d teslamate < "${DATABASE}" && rm -f "${DATABASE}"
-fi
+#######################
+###      Main       ###
+#######################
 
-docker compose --file "${SERVICES}" up --detach --remove-orphans
-if (( SAVE_SETTINGS == 1 )); then
-  write_settings
-else
-  chmod -- 600 "${SETTINGS}"
-fi
+main() {
+  while (( $# > 0 )); do
+    case "${1}" in
+      -y|--yes) AUTO_YES=1; shift ;;
+      -h|--help) printf 'Usage: install.sh [-y|--yes] [-h|--help]\n' >&2; exit 0 ;;
+      *) err "Unknown option: ${1}"; exit 2 ;;
+    esac
+  done
 
-CREDS="" TUNNEL_NOTE="" FRESH_STEPS=""
-[[ -z "${PASSWORD}" ]] || CREDS+=$'\n'"– a password \"${PASSWORD}\" (was generated automatically)"
-if (( TOTP_CHANGED == 1 )) && [[ -n "${TOTP}" ]]; then
-  [[ -z "${CREDS}" ]] || CREDS+=","
-  CREDS+=$'\n'"– a 2FA (TOTP) secret \"${TOTP}\""
-fi
-if [[ -n "${CREDS}" ]]; then
-  CREDS="Save the following credentials, they will be used to log in to TeslaMate:${CREDS}."
-elif [[ -n "${TOTP}" ]]; then
-  CREDS="Your existing password and 2FA (TOTP) were kept unchanged."
-else
-  CREDS="Your existing password was kept unchanged."
-fi
-[[ -z "${TUNNEL}" ]] || TUNNEL_NOTE=$'\n\n'"In the Cloudflare dashboard, wait for the connector to appear online, then add (or check) a public hostname for \"${DOMAIN}\" pointing to HTTP service \"caddy:80\"."
-if (( FRESH_INSTALL == 1 )); then
-  FRESH_STEPS="
+  trap cleanup EXIT
+  trap 'if [[ -t 2 ]]; then printf "\n" >&2; fi; exit 130' INT
+  trap 'exit 143' TERM
+
+  command -v openssl &>/dev/null || die "openssl is required"
+  if ! command -v docker &>/dev/null; then
+    [[ "$(uname -s)" != "Darwin" ]] || die "Install and start Docker Desktop (or Colima) on macOS first"
+    command -v curl &>/dev/null || die "curl is required to install Docker"
+    curl -fsSL https://get.docker.com | sh
+  fi
+  docker info </dev/null &>/dev/null || die "Docker daemon is not running or not accessible (try sudo or the docker group)"
+  docker compose version </dev/null &>/dev/null || die "Docker Compose v2 is required"
+
+  umask 077
+  TMP_DIR="$(mktemp -d "${PWD}/.teslamate.XXXXXX")"
+  local new_svc="${TMP_DIR}/services.yml"
+
+  # 1. Load or collect settings
+  TIMEZONE="" DOMAIN="" TUNNEL="" PASSWORD="" PASSWORD_HASH="" TOTP=""
+  TESLA_API_HOST="${DEFAULT_API}" TESLA_WSS_HOST="${DEFAULT_WSS}" ENCRYPTION_SECRET="" DATABASE_PASSWORD=""
+  TOTP_CHANGED=0 FRESH_INSTALL=0 SAVE_SETTINGS=0
+
+  if [[ ! -e "${SETTINGS}" ]]; then
+    (( AUTO_YES == 0 )) || die "--yes requires an existing ${SETTINGS}"
+    FRESH_INSTALL=1 SAVE_SETTINGS=1
+    TIMEZONE="$(detect_timezone)"
+    if confirm "Is your Tesla for the Chinese market?"; then
+      TESLA_API_HOST="https://owner-api.vn.cloud.tesla.cn"
+      TESLA_WSS_HOST="wss://streaming.vn.cloud.tesla.cn"
+    fi
+    ask_domain
+    [[ "${DOMAIN}" == "localhost" ]] || ask_tunnel
+    ask_totp
+    ENCRYPTION_SECRET="$(rand 50)"
+    DATABASE_PASSWORD="$(rand 50)"
+  else
+    [[ -f "${SETTINGS}" ]] || die "${SETTINGS} must be a regular file"
+    load_settings
+    TIMEZONE="${TIMEZONE:-$(detect_timezone)}"
+    DOMAIN="$(normalize_domain "${DOMAIN}")"
+    TESLA_API_HOST="${TESLA_API_HOST:-${DEFAULT_API}}"
+    TESLA_WSS_HOST="${TESLA_WSS_HOST:-${DEFAULT_WSS}}"
+    local raw_totp="${TOTP}"
+    TOTP="$(printf '%s' "${TOTP}" | LC_ALL=C tr '[:lower:]' '[:upper:]' | LC_ALL=C tr -d $' \t=-')"
+
+    [[ "${DOMAIN}" == "localhost" ]] || { (( ${#DOMAIN} <= 253 )) && [[ "${DOMAIN}" =~ ${DOMAIN_RE} ]]; } || die "Invalid DOMAIN in ${SETTINGS}"
+    [[ -z "${TUNNEL}" || "${DOMAIN}" != "localhost" ]] || die "Cloudflare tunnel cannot be used with localhost"
+    [[ -z "${TUNNEL}" || "${TUNNEL}" =~ ${TUNNEL_RE} ]] || die "Invalid TUNNEL in ${SETTINGS}"
+    [[ -z "${PASSWORD_HASH}" || "${PASSWORD_HASH}" =~ ${HASH_RE} ]] || die "Invalid PASSWORD_HASH in ${SETTINGS}"
+    [[ -z "${raw_totp}" || "${TOTP}" =~ ${TOTP_RE} ]] || die "Invalid TOTP in ${SETTINGS} (must be Base32, at least 128 bits)"
+    [[ -n "${ENCRYPTION_SECRET}" && -n "${DATABASE_PASSWORD}" ]] || die "Missing ENCRYPTION_SECRET or DATABASE_PASSWORD in ${SETTINGS}"
+
+    if (( AUTO_YES == 0 )); then
+      local access_desc="ports 80 and 443" pass_desc="will be generated" totp_desc="disabled"
+      [[ -z "${TUNNEL}" ]] || access_desc="Cloudflare tunnel"
+      [[ -z "${PASSWORD_HASH}" ]] || pass_desc="saved"
+      [[ -z "${TOTP}" ]] || totp_desc="enabled"
+      warn "Current settings:
+– domain: ${DOMAIN}
+– access: ${access_desc}
+– password: ${pass_desc}
+– 2FA (TOTP): ${totp_desc}"
+      if ! confirm "Keep these settings?"; then
+        confirm "Keep domain \"${DOMAIN}\"?" || ask_domain
+        if [[ "${DOMAIN}" != "localhost" ]]; then
+          { [[ -n "${TUNNEL}" ]] && confirm "Keep current Cloudflare tunnel?"; } || ask_tunnel
+        fi
+        [[ -z "${PASSWORD_HASH}" ]] || confirm "Keep current password (answer n to regenerate)?" || PASSWORD_HASH=""
+        if [[ -n "${TOTP}" ]]; then
+          confirm "Keep current 2FA (TOTP)?" || ask_totp "Do you want to generate a new 2FA (TOTP) secret?"
+        else
+          ask_totp
+        fi
+        SAVE_SETTINGS=1
+      fi
+    fi
+  fi
+
+  # 2. Backup database to upgrade postgres if needed
+  if [[ -e "${SERVICES}" && ! -s "${DATABASE}" ]]; then
+    dc up --detach database </dev/null
+    db_ready || exit 1
+    local old_ver
+    old_ver="$(dc exec -T database pg_config --version </dev/null)"
+    [[ "${old_ver}" =~ [0-9]+ ]] && old_ver="${BASH_REMATCH[0]}" || old_ver=""
+    if [[ -n "${old_ver}" ]] && (( 10#${old_ver} < POSTGRES )); then
+      if (( AUTO_YES == 0 )); then
+        confirm "Upgrading postgres is needed. Would you like to create a backup with old data, upgrade postgres and restore the backup?" || exit 0
+      fi
+      dc exec -T database pg_dump -U teslamate teslamate </dev/null > "${DATABASE}" || { rm -f -- "${DATABASE}"; exit 1; }
+    fi
+  fi
+
+  # 3. Generate password hash if needed, render stack, and pull images
+  if [[ -z "${PASSWORD_HASH}" ]]; then
+    PASSWORD="$(rand 30)"
+    docker pull --quiet "${LOCK}" </dev/null >/dev/null
+    PASSWORD_HASH="$(printf '%s\n' "${PASSWORD}" | docker run --rm --interactive --network none --read-only --cap-drop ALL --security-opt no-new-privileges "${LOCK}" caddy hash-password --algorithm argon2id)"
+    [[ "${PASSWORD_HASH}" =~ ${HASH_RE} ]] || die "Failed to hash password"
+    SAVE_SETTINGS=1
+  fi
+  render_services "${new_svc}"
+  dc_f "${new_svc}" pull </dev/null
+  mv -f -- "${new_svc}" "${SERVICES}"
+
+  # 4. Restore the backup if exists
+  if [[ -s "${DATABASE}" ]]; then
+    chmod -- 600 "${DATABASE}"
+    dc down --volumes grafana database </dev/null
+    dc up --detach database </dev/null
+    db_ready || exit 1
+    dc exec -T database psql --set ON_ERROR_STOP=1 -U teslamate -d teslamate -c \
+      "CREATE EXTENSION IF NOT EXISTS cube WITH SCHEMA public; CREATE EXTENSION IF NOT EXISTS earthdistance WITH SCHEMA public;" </dev/null >/dev/null
+    dc exec -T database psql --set ON_ERROR_STOP=1 -U teslamate -d teslamate < "${DATABASE}" >/dev/null
+    rm -f -- "${DATABASE}"
+  fi
+
+  # 5. Start stack and commit settings
+  dc up --detach --remove-orphans </dev/null
+  if (( SAVE_SETTINGS == 1 )); then
+    write_settings
+  else
+    chmod -- 600 "${SETTINGS}"
+  fi
+
+  # 6. Summary
+  local creds="" tunnel_note="" fresh_steps=""
+  [[ -z "${PASSWORD}" ]] || creds+=$'\n'"– a password \"${PASSWORD}\" (was generated automatically)"
+  if (( TOTP_CHANGED == 1 )) && [[ -n "${TOTP}" ]]; then
+    [[ -z "${creds}" ]] || creds+=","
+    creds+=$'\n'"– a 2FA (TOTP) secret \"${TOTP}\""
+  fi
+  if [[ -n "${creds}" ]]; then
+    creds="Save the following credentials, they will be used to log in to TeslaMate:${creds}."
+  elif [[ -n "${TOTP}" ]]; then
+    creds="Your existing password and 2FA (TOTP) were kept unchanged."
+  else
+    creds="Your existing password was kept unchanged."
+  fi
+  [[ -z "${TUNNEL}" ]] || tunnel_note=$'\n\n'"In the Cloudflare dashboard, wait for the connector to appear online, then add (or check) a public hostname for \"${DOMAIN}\" pointing to HTTP service \"caddy:80\"."
+  if (( FRESH_INSTALL == 1 )); then
+    fresh_steps="
 
 Next steps for a fresh installation:
 1. Go to https://${DOMAIN}/ with your browser, log in with the password mentioned above${TOTP:+ and a 6-digit TOTP code}, specify an access token and a refresh token generated with \"Auth app for Tesla\" or \"Tesla Auth\" (https://docs.teslamate.org/docs/faq/#how-to-generate-your-own-tokens), and click \"Sign in\".
 2. Go to https://${DOMAIN}/settings with your browser and specify URLs:
 – \"https://${DOMAIN}\" as URL for the web app,
 – \"https://${DOMAIN}/grafana\" as URL for the dashboards."
-fi
+  fi
 
-style 2 "
-${CREDS}${TUNNEL_NOTE}${FRESH_STEPS}
+  info "
+${creds}${tunnel_note}${fresh_steps}
 
-Enjoy using TeslaMate!\n"
+Enjoy using TeslaMate!"
+  docker image prune --force </dev/null &>/dev/null || :
+}
 
-docker image prune --force &>/dev/null || :
+main "$@"
